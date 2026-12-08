@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Mywire talks to MySQL from Pooka. Every value is sent as a bound
+//// parameter, never as part of the SQL text.
+////
+//// ```pooka
+//// module main
+////
+//// import mywire.{Integer, Text}
+////
+//// main() {
+////   // A throwaway server for trying this out:
+////   // docker run -d -e MYSQL_ROOT_PASSWORD=mywire_test -e MYSQL_DATABASE=mywire \
+////   //   -p 127.0.0.1:53308:3306 mysql:8.4
+////   let options = mywire.Options("127.0.0.1", 53308, "root", "mywire_test", "mywire")
+////   let assert Ok(db) = mywire.connect(options)
+////   let reply = mywire.query(
+////     db,
+////     "SELECT UPPER(CAST(? AS CHAR)), CAST(? AS SIGNED) * 2",
+////     [Text("Emma"), Integer(474)]
+////   )
+////   mywire.close(db)
+////   let assert Ok(found) = reply
+////   assert found.rows == [[Text("EMMA"), Integer(948)]]
+//// }
+//// ```
+////
+//// A `Connection` belongs to one caller; close it when you are done. For
+//// a server that answers many requests at once, `start_pool` keeps a
+//// fixed number of connections and `with_connection` lends one to a
+//// callback.
+////
+//// Use `connect_verified`, or a pool with `Some(ca_file)`, for any server
+//// across a network. The connection then uses TLS 1.2 or newer, and the
+//// server's certificate must match its DNS name and chain to the given
+//// PEM bundle.
+////
+//// Values are `Integer`, `Real`, `Text`, `Boolean` and `Null`. MySQL has
+//// no boolean type, so booleans come back as `Integer(0)` or
+//// `Integer(1)`. Errors are short strings that say what kind of failure
+//// happened, such as "missing table" or "constraint violation". They
+//// never contain the SQL or the values, so they are safe to log.
+
+module mywire
+
+import poolside as resource_pool
+
+/// One open connection to the server.
+class Connection {}
+
+/// A fixed set of connections, lent one caller at a time.
+class Pool {}
+
+class _Pool(owner: resource_pool.Pool(Connection)) is Pool
+
+/// A value sent as a parameter or read from a row.
+class Value {}
+
+/// SQL NULL.
+class Null is Value {}
+
+/// An integer column of any size.
+class Integer(value: Int) is Value
+
+/// A floating-point column.
+class Real(value: Float) is Value
+
+/// A text column.
+class Text(value: String) is Value
+
+/// A boolean parameter. It is stored and read back as 0 or 1.
+class Boolean(value: Bool) is Value
+
+/// Where the server is and how to sign in.
+class Options(
+  host: String,
+  port: Int,
+  user: String,
+  password: String,
+  database: String
+)
+
+/// What a statement returned: its rows, how many rows it changed, and
+/// the `AUTO_INCREMENT` key an insert generated.
+class Reply(rows: List(List(Value)), affected: Int, generated_key: Option(Int))
+
+external _Driver from erlang "mywire_ffi" {
+  connect(
+    host: String,
+    port: Int,
+    user: String,
+    password: String,
+    database: String
+  ) -> Result(Connection, String)
+
+  connect_verified(
+    host: String,
+    port: Int,
+    user: String,
+    password: String,
+    database: String,
+    ca_file: String
+  ) -> Result(Connection, String)
+
+  open_for_pool(
+    host: String,
+    port: Int,
+    user: String,
+    password: String,
+    database: String,
+    ca_file: Option(String)
+  ) -> Result(Connection, String)
+
+  pool_alive(connection: Connection) -> Bool
+
+  pool_close(connection: Connection) -> Nil
+
+  migration_connection(
+    host: String,
+    port: Int,
+    user: String,
+    password: String,
+    database: String,
+    ca_file: Option(String),
+    work: fn(Connection) -> Result(a, String)
+  ) -> Result(a, String)
+
+  close(connection: Connection) -> Nil
+
+  transaction(connection: Connection, work: fn() -> Result(a, String)) -> Result(
+    a,
+    String
+  )
+
+  savepoint(connection: Connection, work: fn() -> Result(a, String)) -> Result(
+    a,
+    String
+  )
+
+  query(
+    connection: Connection,
+    sql: String,
+    parameters: List(#(Int, Int, Float, String, Bool))
+  ) -> Result(
+    #(List(List(#(Int, Int, Float, String, Bool))), Int, Option(Int)),
+    String
+  )
+}
+
+/// Connect without TLS. Use this only for a server on the same machine.
+connect(options: Options) -> Result(Connection, String) {
+  _Driver.connect(
+    options.host,
+    options.port,
+    options.user,
+    options.password,
+    options.database
+  )
+}
+
+/// Connect using TLS and verify the configured DNS host against the certificate.
+/// `ca_file` names a PEM bundle that trusts the database server's issuer.
+connect_verified(options: Options, ca_file: String) -> Result(
+  Connection,
+  String
+) {
+  _Driver.connect_verified(
+    options.host,
+    options.port,
+    options.user,
+    options.password,
+    options.database,
+    ca_file
+  )
+}
+
+/// Start `size` connections, linked to the calling process. Pass
+/// `Some(ca_file)` to verify the server as `connect_verified` does.
+start_pool(options: Options, size: Int, ca_file: Option(String)) -> Result(
+  Pool,
+  String
+) {
+  let factory = resource_pool.Factory(
+    fn() {
+      _Driver.open_for_pool(
+        options.host,
+        options.port,
+        options.user,
+        options.password,
+        options.database,
+        ca_file
+      )
+    },
+    _Driver.pool_close,
+    _Driver.pool_alive
+  )
+  let owner = resource_pool.start(
+    factory,
+    resource_pool.Options(size, 64, 5000)
+  )?
+  Ok(_Pool(owner))
+}
+
+/// Stop the pool and close its connections.
+stop_pool(pool: Pool) -> Nil {
+  let assert _Pool(owner) = pool
+  resource_pool.stop(owner)
+}
+
+/// Borrow a connection for the callback. Keep it within the callback's scope.
+with_connection(pool: Pool, work: fn(Connection) -> Result(a, String)) -> Result(
+  a,
+  String
+) {
+  let assert _Pool(owner) = pool
+  resource_pool.with_resource(owner, work)
+}
+
+/// Like `with_connection`, and `report` hears how long the wait for a
+/// connection took.
+with_connection_observed(
+  pool: Pool,
+  report: fn(resource_pool.Checkout) -> Nil,
+  work: fn(Connection) -> Result(a, String)
+) -> Result(a, String) {
+  let assert _Pool(owner) = pool
+  resource_pool.with_resource_observed(owner, report, work)
+}
+
+/// Run schema changes on a connection of their own, holding a lock so
+/// that two processes never change the schema at the same time.
+with_migration_connection(
+  options: Options,
+  ca_file: Option(String),
+  work: fn(Connection) -> Result(a, String)
+) -> Result(a, String) {
+  _Driver.migration_connection(
+    options.host,
+    options.port,
+    options.user,
+    options.password,
+    options.database,
+    ca_file,
+    work
+  )
+}
+
+/// Close the connection.
+close(connection: Connection) -> Nil {
+  _Driver.close(connection)
+}
+
+/// Run one statement. Each `?` in the SQL stands for the next parameter.
+query(connection: Connection, sql: String, parameters: List(Value)) -> Result(
+  Reply,
+  String
+) {
+  let #(rows, affected, generated_key) = _Driver.query(
+    connection,
+    sql,
+    _bind(parameters)
+  )?
+  Ok(Reply(_rows(rows), affected, generated_key))
+}
+
+/// Commit a successful callback and roll back a callback error. The callback
+/// runs once on this connection. Use transactional tables for writes.
+transaction(connection: Connection, work: fn() -> Result(a, String)) -> Result(
+  a,
+  String
+) {
+  _Driver.transaction(connection, work)
+}
+
+/// Run `work` inside the current transaction, so that an `Error` undoes
+/// only its own work. Outside a transaction it is an error.
+savepoint(connection: Connection, work: fn() -> Result(a, String)) -> Result(
+  a,
+  String
+) {
+  _Driver.savepoint(connection, work)
+}
+
+_bind(values: List(Value)) -> List(#(Int, Int, Float, String, Bool)) {
+  match values {
+    [] -> []
+    [value, ..rest] -> [_wire(value), .._bind(rest)]
+  }
+}
+
+_wire(value: Value) -> #(Int, Int, Float, String, Bool) {
+  match value {
+    Integer(value) -> #(1, value, 0.0, "", False)
+    Real(value) -> #(2, 0, value, "", False)
+    Text(value) -> #(3, 0, 0.0, value, False)
+    Boolean(value) -> #(4, 0, 0.0, "", value)
+    Null() -> #(0, 0, 0.0, "", False)
+  }
+}
+
+_rows(rows: List(List(#(Int, Int, Float, String, Bool)))) -> List(List(Value)) {
+  match rows {
+    [] -> []
+    [row, ..rest] -> [_read(row), .._rows(rest)]
+  }
+}
+
+_read(row: List(#(Int, Int, Float, String, Bool))) -> List(Value) {
+  match row {
+    [] -> []
+    [field, ..rest] -> {
+      let value: Value = match field {
+        #(1, number, _, _, _) -> Integer(number)
+        #(2, _, number, _, _) -> Real(number)
+        #(3, _, _, text, _) -> Text(text)
+        #(4, _, _, _, boolean) -> Boolean(boolean)
+        _ -> Null()
+      }
+      [value, .._read(rest)]
+    }
+  }
+}

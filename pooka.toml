@@ -1,0 +1,14 @@
+name = "mywire"
+version = "1.0.0"
+description = "A typed MySQL client for Pooka: verified TLS, bound parameters and pooled connections"
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "thehotspur", repo = "mywire" }
+links = [
+  { title = "Issues", href = "https://github.com/thehotspur/mywire/issues" },
+  { title = "Compiler", href = "https://github.com/pooka-lang/pooka" },
+]
+
+[dependencies]
+mysql = "1.9.1"
+pooka_stdlib = ">= 0.5.0 and < 1.0.0"
+poolside = ">= 1.0.0 and < 2.0.0"

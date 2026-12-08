@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// These tests need a MySQL server. Start one with
+// `docker run -e MYSQL_ROOT_PASSWORD=mywire_test -e MYSQL_DATABASE=mywire -p 3306:3306 mysql:8.4`
+// and set MYWIRE_PORT to its port.
+
+module mywire_test
+
+import mywire.{Boolean, Integer, Null, Real, Text}
+import pooka/env
+import pooka/int
+
+_options() -> mywire.Options {
+  let assert Ok(Some(port)) = env.get("MYWIRE_PORT")
+  let assert Ok(port) = int.parse(port)
+  mywire.Options("127.0.0.1", port, "root", "mywire_test", "mywire")
+}
+
+// Each test gets its own table, because tests run at the same time.
+_with_table(name: String, columns: String, work: fn(mywire.Connection) -> a) -> a {
+  let assert Ok(db) = mywire.connect(_options())
+  let _ = mywire.query(db, "DROP TABLE IF EXISTS " + name, [])
+  let assert Ok(_) = mywire.query(
+    db,
+    "CREATE TABLE " + name + " (" + columns + ") ENGINE=InnoDB",
+    []
+  )
+  let result = work(db)
+  let _ = mywire.query(db, "DROP TABLE " + name, [])
+  mywire.close(db)
+  result
+}
+
+test "values travel as bound parameters and come back typed" {
+  let assert Ok(db) = mywire.connect(_options())
+  let reply = mywire.query(
+    db,
+    "SELECT CAST(? AS SIGNED), CAST(? AS DOUBLE), CAST(? AS CHAR), ?, ?",
+    [
+      Integer(42),
+      Real(2.5),
+      Text("Robert'); DROP TABLE books;--"),
+      Boolean(True),
+      Null()
+    ]
+  )
+  mywire.close(db)
+  let assert Ok(found) = reply
+  // MySQL has no boolean type, so a boolean comes back as 0 or 1.
+  assert found.rows == [
+    [
+      Integer(42),
+      Real(2.5),
+      Text("Robert'); DROP TABLE books;--"),
+      Integer(1),
+      Null()
+    ],
+  ]
+}
+
+test "writes report changed rows and the generated key" {
+  _with_table(
+    "mywire_books",
+    "id BIGINT AUTO_INCREMENT PRIMARY KEY, title TEXT NOT NULL",
+    fn(db) {
+      let assert Ok(first) = mywire.query(
+        db,
+        "INSERT INTO mywire_books (title) VALUES (?)",
+        [Text("Emma")]
+      )
+      assert first.affected == 1
+      assert first.generated_key == Some(1)
+      let assert Ok(second) = mywire.query(
+        db,
+        "INSERT INTO mywire_books (title) VALUES (?)",
+        [Text("Persuasion")]
+      )
+      assert second.generated_key == Some(2)
+      let assert Ok(changed) = mywire.query(
+        db,
+        "UPDATE mywire_books SET title = ? WHERE id = ?",
+        [Text("Emma, again"), Integer(1)]
+      )
+      assert changed.affected == 1
+      assert changed.generated_key == None
+      let assert Ok(read) = mywire.query(
+        db,
+        "SELECT title FROM mywire_books ORDER BY id",
+        []
+      )
+      assert read.rows == [[Text("Emma, again")], [Text("Persuasion")]]
+    }
+  )
+}
+
+test "a transaction commits on Ok and rolls back on Error" {
+  _with_table("mywire_ledger", "entry TEXT NOT NULL", fn(db) {
+    assert mywire.transaction(db, fn() {
+      let _ = mywire.query(db, "INSERT INTO mywire_ledger VALUES ('kept')", [])?
+      Ok("done")
+    }) == Ok("done")
+    assert mywire.transaction(db, fn() {
+      let _ = mywire.query(
+        db,
+        "INSERT INTO mywire_ledger VALUES ('dropped')",
+        []
+      )?
+      Error("changed my mind")
+    }) == Error("changed my mind")
+    let assert Ok(read) = mywire.query(
+      db,
+      "SELECT entry FROM mywire_ledger",
+      []
+    )
+    assert read.rows == [[Text("kept")]]
+  })
+}
+
+test "a savepoint undoes only its own work" {
+  _with_table("mywire_steps", "step TEXT NOT NULL", fn(db) {
+    assert mywire.savepoint(db, fn() { Ok(1) }) == Error(
+      "A savepoint requires an active MySQL transaction"
+    )
+    let outcome = mywire.transaction(db, fn() {
+      let _ = mywire.query(db, "INSERT INTO mywire_steps VALUES ('outer')", [])?
+      let inner = mywire.savepoint(db, fn() {
+        let _ = mywire.query(
+          db,
+          "INSERT INTO mywire_steps VALUES ('inner')",
+          []
+        )?
+        Error("undo the inner step")
+      })
+      assert inner == Error("undo the inner step")
+      Ok(Nil)
+    })
+    assert outcome == Ok(Nil)
+    let assert Ok(read) = mywire.query(db, "SELECT step FROM mywire_steps", [])
+    assert read.rows == [[Text("outer")]]
+  })
+}
+
+test "failures name their kind without echoing SQL or values" {
+  _with_table("mywire_unique", "code VARCHAR(40) PRIMARY KEY", fn(db) {
+    assert mywire.query(db, "SELECT * FROM mywire_missing", []) == Error(
+      "missing table"
+    )
+    assert mywire.query(db, "SELECT nothing_here FROM mywire_unique", []) == Error(
+      "missing column"
+    )
+    assert mywire.query(db, "SELEC 1", []) == Error("invalid SQL")
+    let assert Ok(_) = mywire.query(
+      db,
+      "INSERT INTO mywire_unique VALUES (?)",
+      [Text("secret value")]
+    )
+    assert mywire.query(
+      db,
+      "INSERT INTO mywire_unique VALUES (?)",
+      [Text("secret value")]
+    ) == Error("constraint violation")
+  })
+  let wrong = mywire.Options("127.0.0.1", 1, "root", "mywire_test", "mywire")
+  assert mywire.connect(wrong) == Error("Could not connect to MySQL")
+}
+
+test "a pool lends each connection to one callback at a time" {
+  let assert Ok(pool) = mywire.start_pool(_options(), 2, None)
+  let borrowed = mywire.with_connection(pool, fn(db) {
+    let assert Ok(found) = mywire.query(db, "SELECT CONNECTION_ID()", [])
+    Ok(found.rows)
+  })
+  let assert Ok([[Integer(_)]]) = borrowed
+  let waited = mywire.with_connection_observed(
+    pool,
+    fn(checkout) { assert checkout.granted },
+    fn(db) { mywire.query(db, "SELECT 1", []) }
+  )
+  let assert Ok(_) = waited
+  mywire.stop_pool(pool)
+}
+
+test "schema changes run on their own locked connection" {
+  let outcome = mywire.with_migration_connection(_options(), None, fn(db) {
+    let _ = mywire.query(db, "DROP TABLE IF EXISTS mywire_migrated", [])
+    let _ = mywire.query(db, "CREATE TABLE mywire_migrated (id INT)", [])?
+    let _ = mywire.query(db, "DROP TABLE mywire_migrated", [])?
+    Ok("migrated")
+  })
+  assert outcome == Ok("migrated")
+}

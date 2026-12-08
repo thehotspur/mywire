@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module tls_test
+
+import mywire
+
+test "verified MySQL connections reject IP literals and missing CA bundles" {
+  let ip = mywire.Options("127.0.0.1", 1, "user", "", "sample")
+  let dns = mywire.Options("db.example.test", 1, "user", "", "sample")
+  assert mywire.connect_verified(ip, "unused.pem") == Error(
+    "Verified MySQL TLS requires a DNS hostname"
+  )
+  assert mywire.connect_verified(dns, "") == Error(
+    "The MySQL TLS CA file is missing"
+  )
+  assert mywire.connect_verified(dns, "test/missing-ca-bundle.pem") == Error(
+    "The MySQL TLS CA file is missing"
+  )
+}

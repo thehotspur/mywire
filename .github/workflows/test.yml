@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: mywire_test
+          MYSQL_DATABASE: mywire
+        ports: ["3306:3306"]
+        options: --health-cmd "mysqladmin ping -pmywire_test" --health-interval 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          rebar3-version: "3"
+      - uses: peregrinefinch/setup-pooka@v1
+        with:
+          pooka-version: "0.5.0"
+      - run: pooka deps download
+      - run: pooka test
+        env:
+          MYWIRE_PORT: "3306"
+      - run: pooka format --check
+      - run: pooka docs
